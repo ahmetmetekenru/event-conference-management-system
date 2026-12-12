@@ -1,0 +1,338 @@
+=====================================================================
+CMPE3111 - Group 10 - Event and Conference Management System
+File 15: Backup and Recovery
+=====================================================================
+
+Tools : pg_dump, pg_dumpall, pg_restore, psql, createdb, dropdb
+        (installed with PostgreSQL in  C:\Program Files\PostgreSQL\16\bin)
+Folder: backups\   (create it first with: mkdir backups; the commands below write
+        the backup files there - their execution output is recorded below)
+
+Backup strategy of the system
+-----------------------------
+ * Daily full logical backup in CUSTOM format (compressed, allows
+   selective restore of single tables)                       -> event_mgmt.dump
+ * Weekly plain SQL backup (human readable, portable to other servers,
+   restorable with psql only)                                 -> event_mgmt_full.sql
+ * Schema-only backup after every structural change           -> event_mgmt_schema_only.sql
+ * Hourly backup of the financial tables (payment, audit_log)  -> event_mgmt_payments.dump
+ * Roles and passwords (global objects are NOT part of pg_dump) -> globals_roles.sql
+ * Every backup is verified by restoring it into a separate database
+   and comparing row counts and checksums (steps 3-5).
+
+---------------------------------------------------------------------
+COMMANDS (Windows Command Prompt / PowerShell, PostgreSQL on port 5432)
+Run them in the project folder; the backup is taken after files 01-16.
+---------------------------------------------------------------------
+set PGPASSWORD=<postgres password>        (or type it when prompted)
+
+1) Full backup - plain SQL
+   pg_dump -h localhost -p 5432 -U postgres -d event_mgmt -F p --no-owner -f backups\event_mgmt_full.sql
+
+2) Backups in other formats
+   pg_dump -h localhost -p 5432 -U postgres -d event_mgmt -F c -Z 6 -f backups\event_mgmt.dump
+   pg_dump -h localhost -p 5432 -U postgres -d event_mgmt --schema-only -f backups\event_mgmt_schema_only.sql
+   pg_dump -h localhost -p 5432 -U postgres -d event_mgmt -F c -t payment -t audit_log -f backups\event_mgmt_payments.dump
+   pg_dumpall -h localhost -p 5432 -U postgres --globals-only -f backups\globals_roles.sql
+   pg_restore -l backups\event_mgmt.dump                     (table of contents of the archive)
+
+3) Restore into a new database
+   dropdb   -h localhost -p 5432 -U postgres --if-exists event_mgmt_restore
+   createdb -h localhost -p 5432 -U postgres -T template0 -E UTF8 event_mgmt_restore
+   pg_restore -h localhost -p 5432 -U postgres -d event_mgmt_restore --no-owner --exit-on-error -v backups\event_mgmt.dump
+
+   Alternative (plain SQL file):
+   createdb -h localhost -p 5432 -U postgres -T template0 -E UTF8 event_mgmt_restore2
+   psql -h localhost -p 5432 -U postgres -d event_mgmt_restore2 -v ON_ERROR_STOP=1 -f backups\event_mgmt_full.sql
+
+4) Verify restored tables and records (run in BOTH databases and compare)
+   psql -h localhost -p 5432 -U postgres -d event_mgmt         -f backups\verify_counts.sql
+   psql -h localhost -p 5432 -U postgres -d event_mgmt_restore -f backups\verify_counts.sql
+
+5) Consistency tests after recovery
+   psql -h localhost -p 5432 -U postgres -d event_mgmt_restore -f backups\consistency_checks.sql
+
+6) Single-table recovery after an accident (e.g. TRUNCATE feedback)
+   pg_restore -h localhost -p 5432 -U postgres -d event_mgmt_restore --data-only --disable-triggers -t feedback backups\event_mgmt.dump
+
+7) Clean-up: drop the test databases before re-running 16_security.sql
+   (roles cannot be dropped while another database still references them)
+   dropdb -h localhost -p 5432 -U postgres event_mgmt_restore
+   dropdb -h localhost -p 5432 -U postgres event_mgmt_restore2
+
+---------------------------------------------------------------------
+Save as backups\verify_counts.sql (used in step 4)
+---------------------------------------------------------------------
+SELECT current_database() AS db, SUM(n) AS total_rows, COUNT(*) AS tables, string_agg(t || '=' || n, ', ' ORDER BY t) AS per_table
+FROM (
+ SELECT 'audit_log' t, COUNT(*) n FROM audit_log UNION ALL SELECT 'city', COUNT(*) FROM city UNION ALL
+ SELECT 'concert', COUNT(*) FROM concert UNION ALL SELECT 'conference', COUNT(*) FROM conference UNION ALL
+ SELECT 'event', COUNT(*) FROM event UNION ALL SELECT 'event_session', COUNT(*) FROM event_session UNION ALL
+ SELECT 'event_sponsor', COUNT(*) FROM event_sponsor UNION ALL SELECT 'feedback', COUNT(*) FROM feedback UNION ALL
+ SELECT 'organizer', COUNT(*) FROM organizer UNION ALL SELECT 'participant', COUNT(*) FROM participant UNION ALL
+ SELECT 'payment', COUNT(*) FROM payment UNION ALL SELECT 'registration', COUNT(*) FROM registration UNION ALL
+ SELECT 'seminar', COUNT(*) FROM seminar UNION ALL SELECT 'session_speaker', COUNT(*) FROM session_speaker UNION ALL
+ SELECT 'speaker', COUNT(*) FROM speaker UNION ALL SELECT 'sponsor', COUNT(*) FROM sponsor UNION ALL
+ SELECT 'staff', COUNT(*) FROM staff UNION ALL SELECT 'ticket', COUNT(*) FROM ticket UNION ALL
+ SELECT 'ticket_type', COUNT(*) FROM ticket_type UNION ALL SELECT 'venue', COUNT(*) FROM venue) x;
+SELECT md5(string_agg(payment_id || ':' || amount || ':' || payment_status, ',' ORDER BY payment_id)) AS payment_checksum,
+       SUM(amount) FILTER (WHERE payment_status = 'COMPLETED') AS completed_revenue FROM payment;
+
+---------------------------------------------------------------------
+Save as backups\consistency_checks.sql (used in step 5)
+---------------------------------------------------------------------
+-- 1. objects restored
+SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE') AS tables,
+       (SELECT COUNT(*) FROM information_schema.views  WHERE table_schema='public') AS views,
+       (SELECT COUNT(*) FROM pg_proc WHERE pronamespace='public'::regnamespace AND prokind='f' AND proname LIKE 'fn\_%') AS functions,
+       (SELECT COUNT(*) FROM pg_proc WHERE pronamespace='public'::regnamespace AND prokind='p') AS procedures,
+       (SELECT COUNT(DISTINCT tgname) FROM pg_trigger WHERE NOT tgisinternal) AS triggers,
+       (SELECT COUNT(*) FROM pg_indexes WHERE schemaname='public' AND indexname LIKE 'idx\_%') AS custom_indexes,
+       (SELECT COUNT(*) FROM pg_constraint WHERE connamespace='public'::regnamespace) AS constraints;
+-- 2. referential integrity: orphan rows (all must be 0)
+SELECT (SELECT COUNT(*) FROM ticket t LEFT JOIN registration r USING (registration_id) WHERE r.registration_id IS NULL) AS orphan_tickets,
+       (SELECT COUNT(*) FROM payment p LEFT JOIN registration r USING (registration_id) WHERE r.registration_id IS NULL) AS orphan_payments,
+       (SELECT COUNT(*) FROM registration r LEFT JOIN participant p USING (participant_id) WHERE p.participant_id IS NULL) AS orphan_registrations,
+       (SELECT COUNT(*) FROM event e WHERE NOT EXISTS (SELECT 1 FROM conference c WHERE c.event_id=e.event_id)
+          AND NOT EXISTS (SELECT 1 FROM seminar s WHERE s.event_id=e.event_id)
+          AND NOT EXISTS (SELECT 1 FROM concert c WHERE c.event_id=e.event_id)) AS events_without_subtype;
+-- 3. business consistency: sold_count equals real tickets (must be 0 mismatches)
+SELECT COUNT(*) AS sold_count_mismatches FROM ticket_type tt
+WHERE tt.sold_count <> (SELECT COUNT(*) FROM ticket t WHERE t.ticket_type_id = tt.ticket_type_id AND t.status IN ('ACTIVE','USED'));
+-- 4. sequences continue after the restored max id (next insert works)
+SELECT last_value >= (SELECT MAX(payment_id) FROM payment) AS payment_seq_ok FROM payment_payment_id_seq;
+-- 5. constraints still enforced after restore (EXPECTED ERROR)
+INSERT INTO feedback (registration_id, rating) VALUES (1, 9);
+-- 6. functions / views work on the restored data
+SELECT fn_event_revenue(1) AS revenue_event_1, fn_available_seats(28) AS seats_event_28;
+SELECT title, ticket_income, total_income FROM vw_event_financials ORDER BY total_income DESC LIMIT 3;
+
+=====================================================================
+EXECUTION EVIDENCE
+Executed on 12.12.2026 against the final event_mgmt database (after
+files 01-16), PostgreSQL 16.2, local test server. Output copied
+unchanged; only very long listings are shortened.
+=====================================================================
+
+### STEP 1 - Full logical backup, plain SQL format
+$ pg_dump -h localhost -p 5432 -U postgres -d event_mgmt -F p --no-owner -f backups/event_mgmt_full.sql
+[exit code 0]
+
+### STEP 2 - Backup in custom (compressed) format + schema-only + single table + globals
+$ pg_dump -h localhost -p 5432 -U postgres -d event_mgmt -F c -Z 6 -f backups/event_mgmt.dump
+[exit code 0]
+
+$ pg_dump -h localhost -p 5432 -U postgres -d event_mgmt --schema-only -f backups/event_mgmt_schema_only.sql
+[exit code 0]
+
+$ pg_dump -h localhost -p 5432 -U postgres -d event_mgmt -F c -t payment -t audit_log -f backups/event_mgmt_payments.dump
+[exit code 0]
+
+$ pg_dumpall -h localhost -p 5432 -U postgres --globals-only -f backups/globals_roles.sql
+[exit code 0]
+
+$ dir backups
+157056	event_mgmt.dump
+199985	event_mgmt_full.sql
+16255	event_mgmt_payments.dump
+96234	event_mgmt_schema_only.sql
+2452	globals_roles.sql
+
+$ pg_restore -l backups/event_mgmt.dump
+;
+; Archive created at 2026-12-12 22:01:53
+;     dbname: event_mgmt
+;     TOC Entries: 278
+;     Compression: gzip
+;     Dump Version: 1.15-0
+;     Format: CUSTOM
+;     Integer: 4 bytes
+;     Offset: 8 bytes
+;     Dumped from database version: 16.2
+;     Dumped by pg_dump version: 16.2
+;
+;
+; Selected TOC Entries:
+;
+2924; 0 0 ACL - SCHEMA public pg_database_owner
+278; 1255 24642 FUNCTION public fn_available_seats(integer) postgres
+2925; 0 0 ACL public FUNCTION fn_available_seats(p_event_id integer) postgres
+285; 1255 24643 FUNCTION public fn_discounted_price(integer, timestamp without time zone) postgres
+2926; 0 0 ACL public FUNCTION fn_discounted_price(p_ticket_type_id integer, p_purchase_time timestamp without time zone) postgres
+277; 1255 24645 FUNCTION public fn_event_avg_rating(integer) postgres
+2927; 0 0 ACL public FUNCTION fn_event_avg_rating(p_event_id integer) postgres
+286; 1255 24641 FUNCTION public fn_event_revenue(integer) postgres
+2928; 0 0 ACL public FUNCTION fn_event_revenue(p_event_id integer) postgres
+282; 1255 24646 FUNCTION public fn_events_by_city(character varying, date) postgres
+2929; 0 0 ACL public FUNCTION fn_events_by_city(p_city character varying, p_from date) postgres
+276; 1255 24644 FUNCTION public fn_participant_total_spent(integer) postgres
+2930; 0 0 ACL public FUNCTION fn_participant_total_spent(p_participant_id integer) postgres
+268; 1255 24652 PROCEDURE public sp_add_sponsor_to_event(integer, integer, character varying, numeric) postgres
+   ... (252 more lines omitted) ...
+2718; 2606 24484 FK CONSTRAINT public ticket fk_ticket_registration postgres
+2719; 2606 24489 FK CONSTRAINT public ticket fk_ticket_type postgres
+2715; 2606 24456 FK CONSTRAINT public ticket_type fk_tt_event postgres
+2700; 2606 24327 FK CONSTRAINT public venue fk_venue_city postgres
+2175; 826 24724 DEFAULT ACL public DEFAULT PRIVILEGES FOR TABLES postgres
+[exit code 0]
+
+### STEP 3 - Restore into a new database with pg_restore
+$ dropdb -h localhost -p 5432 -U postgres --if-exists event_mgmt_restore
+NOTICE:  database "event_mgmt_restore" does not exist, skipping
+[exit code 0]
+
+$ createdb -h localhost -p 5432 -U postgres -T template0 -E UTF8 event_mgmt_restore
+[exit code 0]
+
+$ pg_restore -h localhost -p 5432 -U postgres -d event_mgmt_restore --no-owner --exit-on-error -v backups/event_mgmt.dump
+pg_restore: connecting to database for restore
+pg_restore: creating FUNCTION "public.fn_available_seats(integer)"
+pg_restore: creating FUNCTION "public.fn_discounted_price(integer, timestamp without time zone)"
+pg_restore: creating FUNCTION "public.fn_event_avg_rating(integer)"
+pg_restore: creating FUNCTION "public.fn_event_revenue(integer)"
+pg_restore: creating FUNCTION "public.fn_events_by_city(character varying, date)"
+pg_restore: creating FUNCTION "public.fn_participant_total_spent(integer)"
+pg_restore: creating PROCEDURE "public.sp_add_sponsor_to_event(integer, integer, character varying, numeric)"
+pg_restore: creating PROCEDURE "public.sp_cancel_registration(integer, text)"
+pg_restore: creating PROCEDURE "public.sp_check_in(character varying)"
+pg_restore: creating PROCEDURE "public.sp_create_event(integer, integer, character varying, character varying, timestamp without time zone, timestamp without time zone, integer, numeric, character varying, character varying, integer)"
+pg_restore: creating PROCEDURE "public.sp_purchase_ticket(integer, integer, integer, character varying, integer)"
+pg_restore: creating PROCEDURE "public.sp_register_participant(character varying, character varying, character varying, character varying, date, character varying, integer)"
+pg_restore: creating FUNCTION "public.trgfn_audit()"
+pg_restore: creating FUNCTION "public.trgfn_event_auto_sold_out()"
+pg_restore: creating FUNCTION "public.trgfn_event_status_transition()"
+pg_restore: creating FUNCTION "public.trgfn_event_venue_check()"
+pg_restore: creating FUNCTION "public.trgfn_feedback_validate()"
+pg_restore: creating FUNCTION "public.trgfn_registration_touch()"
+   ... (248 more lines omitted) ...
+pg_restore: creating ACL "public.TABLE vw_participant_summary"
+pg_restore: creating ACL "public.TABLE vw_session_schedule"
+pg_restore: creating ACL "public.TABLE vw_sponsor_portfolio"
+pg_restore: creating ACL "public.TABLE vw_ticket_availability"
+pg_restore: creating DEFAULT ACL "public.DEFAULT PRIVILEGES FOR TABLES"
+[exit code 0]
+
+### STEP 4 - Verify restored tables and records (original vs. restored)
+$ psql -h localhost -p 5432 -U postgres -X -d event_mgmt -f counts.sql
+     db     | total_rows | tables |                                                                                                                                    per_table                                                                                                                                     
+------------+------------+--------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ event_mgmt |       1526 |     20 | audit_log=17, city=10, concert=11, conference=10, event=32, event_session=50, event_sponsor=58, feedback=97, organizer=10, participant=72, payment=297, registration=296, seminar=11, session_speaker=64, speaker=22, sponsor=14, staff=16, ticket=352, ticket_type=74, venue=13
+(1 row)
+
+         payment_checksum         | completed_revenue 
+----------------------------------+-------------------
+ 6a2110bf16dd5d444724f863ee1a8737 |         243711.00
+(1 row)
+
+[exit code 0]
+
+$ psql -h localhost -p 5432 -U postgres -X -d event_mgmt_restore -f counts.sql
+         db         | total_rows | tables |                                                                                                                                    per_table                                                                                                                                     
+--------------------+------------+--------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ event_mgmt_restore |       1526 |     20 | audit_log=17, city=10, concert=11, conference=10, event=32, event_session=50, event_sponsor=58, feedback=97, organizer=10, participant=72, payment=297, registration=296, seminar=11, session_speaker=64, speaker=22, sponsor=14, staff=16, ticket=352, ticket_type=74, venue=13
+(1 row)
+
+         payment_checksum         | completed_revenue 
+----------------------------------+-------------------
+ 6a2110bf16dd5d444724f863ee1a8737 |         243711.00
+(1 row)
+
+[exit code 0]
+
+### STEP 5 - Consistency tests on the restored database
+$ psql -h localhost -p 5432 -U postgres -X -d event_mgmt_restore -f consistency.sql
+ tables | views | functions | procedures | triggers | custom_indexes | constraints 
+--------+-------+-----------+------------+----------+----------------+-------------
+     20 |     7 |         6 |          6 |        9 |              7 |          91
+(1 row)
+
+ orphan_tickets | orphan_payments | orphan_registrations | events_without_subtype 
+----------------+-----------------+----------------------+------------------------
+              0 |               0 |                    0 |                      0
+(1 row)
+
+ sold_count_mismatches 
+-----------------------
+                     0
+(1 row)
+
+ payment_seq_ok 
+----------------
+ t
+(1 row)
+
+psql:consistency.sql:22: ERROR:  new row for relation "feedback" violates check constraint "ck_feedback_rating"
+DETAIL:  Failing row contains (100, 1, 9, null, 2026-12-12 19:01:56.370714).
+ revenue_event_1 | seats_event_28 
+-----------------+----------------
+        21280.00 |            483
+(1 row)
+
+             title             | ticket_income | total_income 
+-------------------------------+---------------+--------------
+ Cloud Native Turkiye 2027     |      12320.00 |    808320.00
+ Aegean Renewable Energy Forum |      13965.00 |    636965.00
+ Anatolian Rock Night          |      15210.00 |    617210.00
+(3 rows)
+
+[exit code 0]
+
+### STEP 6 - Disaster simulation: accidental TRUNCATE, single-table recovery
+$ psql -h localhost -p 5432 -U postgres -X -d event_mgmt_restore -c TRUNCATE feedback; -c SELECT COUNT(*) AS feedback_rows_after_accident FROM feedback;
+TRUNCATE TABLE
+ feedback_rows_after_accident 
+------------------------------
+                            0
+(1 row)
+
+[exit code 0]
+
+$ pg_restore -h localhost -p 5432 -U postgres -d event_mgmt_restore --data-only --disable-triggers -t feedback backups/event_mgmt.dump
+[exit code 0]
+
+$ psql -h localhost -p 5432 -U postgres -X -d event_mgmt_restore -c SELECT COUNT(*) AS feedback_rows_recovered FROM feedback;
+ feedback_rows_recovered 
+-------------------------
+                      97
+(1 row)
+
+[exit code 0]
+
+### STEP 7 - Plain SQL backup restored with psql (alternative method)
+$ dropdb -h localhost -p 5432 -U postgres --if-exists event_mgmt_restore2
+NOTICE:  database "event_mgmt_restore2" does not exist, skipping
+[exit code 0]
+
+$ createdb -h localhost -p 5432 -U postgres -T template0 -E UTF8 event_mgmt_restore2
+[exit code 0]
+
+$ psql -h localhost -p 5432 -U postgres -d event_mgmt_restore2 -v ON_ERROR_STOP=1 -f backups/event_mgmt_full.sql
+[exit code 0]  (0 errors)
+
+$ psql -h localhost -p 5432 -U postgres -X -d event_mgmt_restore2 -f counts.sql
+         db          | total_rows | tables |                                                                                                                                    per_table                                                                                                                                     
+---------------------+------------+--------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ event_mgmt_restore2 |       1526 |     20 | audit_log=17, city=10, concert=11, conference=10, event=32, event_session=50, event_sponsor=58, feedback=97, organizer=10, participant=72, payment=297, registration=296, seminar=11, session_speaker=64, speaker=22, sponsor=14, staff=16, ticket=352, ticket_type=74, venue=13
+(1 row)
+
+         payment_checksum         | completed_revenue 
+----------------------------------+-------------------
+ 6a2110bf16dd5d444724f863ee1a8737 |         243711.00
+(1 row)
+
+[exit code 0]
+
+
+=====================================================================
+RESULT SUMMARY
+=====================================================================
+ Check                                     Original     Restored (dump)    Restored (plain SQL)
+ Total rows in 20 tables                   1526         1526               1526
+ Completed revenue (TRY)                   243711.00    243711.00          243711.00
+ MD5 checksum of payment table             6a2110bf16...  identical          identical
+ Tables / views / functions / procedures   -            20 / 7 / 6 / 6
+ Triggers / custom indexes / constraints   -            9 / 7 / 91
+ Orphan rows, sold_count mismatches        -            0 / 0
+ CHECK constraint still enforced           -            yes (rating 9 rejected)
+ Accidental TRUNCATE of feedback           -            97 rows recovered from the dump
+ => The backups are complete and the restored database is consistent.
