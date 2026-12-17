@@ -41,8 +41,8 @@ CREATE INDEX IF NOT EXISTS idx_participant_lower_email
 CREATE INDEX IF NOT EXISTS idx_participant_name
     ON participant (last_name, first_name);
 
--- I6. Range index on event start time (upcoming events, calendars,
---     fn_events_by_city) together with the venue for overlap checks.
+-- I6. Composite index (venue_id, start_datetime): venue schedules and
+--     overlap checks for the same venue, ordered by start time.
 CREATE INDEX IF NOT EXISTS idx_event_venue_start
     ON event (venue_id, start_datetime);
 
